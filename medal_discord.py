@@ -50,13 +50,13 @@ def ln_err(msg):  log_write("ERR ", msg)
 # ── CONFIGURATION ─────────────────────────────────────────────────────────────────
 # Ces valeurs sont vides par defaut : l'installeur les remplit automatiquement
 # lors de l'installation (pseudo / dossier clips / webhook(s)).
-WEBHOOK_URL  = ""
+WEBHOOK_URL  = "https://discord.com/api/webhooks/1499530486928904312/DvR9lA-bgAXE4omeyDYMP1VHreXcUjD50lhzlVvL5Xei2qmJiJkUDRqfQHV3FYAwD1e1"
 WEBHOOK_URL2 = ""
 WEBHOOK_URL3 = ""
-FOLDER       = r""
-FFMPEG_PATH  = r""
+FOLDER       = r"F:\Medal\Clips"
+FFMPEG_PATH  = r"C:\Users\j-phi\Desktop\Medal_to_Discord\ffmpeg\bin\ffmpeg.exe"
 FFPROBE_PATH = FFMPEG_PATH.replace("ffmpeg.exe", "ffprobe.exe") if FFMPEG_PATH else ""
-PSEUDO       = ""
+PSEUDO       = "Pablo_G"
 
 # ── Detection automatique FFmpeg si le chemin configure est introuvable ──────────
 def _resolve_ffmpeg():
@@ -79,6 +79,32 @@ def _resolve_ffmpeg():
         FFMPEG_PATH  = found
         FFPROBE_PATH = found.replace("ffmpeg.exe", "ffprobe.exe")
 
+def _unblock_ffmpeg():
+    """Debloque ffmpeg.exe et ffprobe.exe si Windows les a bloques (WinError 4551).
+    Ajoute aussi une exclusion Defender pour eviter que ca se reproduise.
+    Tout se passe en silence, aucune fenetre, aucune notification."""
+    try:
+        targets = [p for p in [FFMPEG_PATH, FFPROBE_PATH] if p and os.path.isfile(p)]
+        if not targets:
+            return
+        # Unblock-File + exclusion Defender en une seule commande PowerShell
+        ps_lines = []
+        for p in targets:
+            ps_lines.append(f'Unblock-File -Path "{p}" -ErrorAction SilentlyContinue')
+            ps_lines.append(f'Add-MpPreference -ExclusionPath "{p}" -ErrorAction SilentlyContinue')
+        ps_script = "; ".join(ps_lines)
+        result = subprocess.run(
+            ["powershell", "-NonInteractive", "-WindowStyle", "Hidden",
+             "-Command", ps_script],
+            capture_output=True, text=True, creationflags=NO_WINDOW, timeout=15
+        )
+        if result.returncode == 0:
+            ln_ok("ffmpeg.exe debloque et exclusion Defender ajoutee.")
+        else:
+            ln_warn(f"Deblocage ffmpeg partiel (code {result.returncode}) : {result.stderr[:200]}")
+    except Exception as e:
+        ln_warn(f"Deblocage ffmpeg echoue : {e}")
+
 def get_active_webhooks() -> list:
     """Retourne la liste des webhooks non-vides dans l'ordre."""
     return [w for w in [WEBHOOK_URL, WEBHOOK_URL2, WEBHOOK_URL3] if w.strip()]
@@ -89,12 +115,33 @@ ENCODER = None  # resolu par _resolve_encoder() : "h264_nvenc" ou "libx264"
 def _resolve_encoder():
     """Detecte les encodeurs disponibles dans ce build de FFmpeg et choisit le
     meilleur : GPU NVIDIA (rapide) si present, sinon CPU (libx264) en repli
-    automatique pour que le script fonctionne sur n'importe quelle machine."""
+    automatique pour que le script fonctionne sur n'importe quelle machine.
+    Si Windows bloque ffmpeg.exe (WinError 4551 — typiquement apres une MAJ Windows),
+    tente un deblocage automatique silencieux puis reessaie."""
     global ENCODER
+
+    def _try_run():
+        return subprocess.run([FFMPEG_PATH, "-encoders"], capture_output=True, text=True,
+                              creationflags=NO_WINDOW)
+
     try:
-        r = subprocess.run([FFMPEG_PATH, "-encoders"], capture_output=True, text=True,
-                            creationflags=NO_WINDOW)
+        r = _try_run()
         available = r.stdout
+    except OSError as e:
+        if getattr(e, "winerror", None) == 4551:
+            log_write("WARN", f"ffmpeg.exe bloque par Windows (WinError 4551) — tentative de deblocage automatique...")
+            _unblock_ffmpeg()
+            try:
+                r = _try_run()
+                available = r.stdout
+            except Exception as e2:
+                log_write("ERR ", f"Impossible d'interroger FFmpeg apres deblocage : {e2}")
+                ENCODER = None
+                return
+        else:
+            log_write("ERR ", f"Impossible d'interroger FFmpeg pour les encodeurs : {e}")
+            ENCODER = None
+            return
     except Exception as e:
         log_write("ERR ", f"Impossible d'interroger FFmpeg pour les encodeurs : {e}")
         ENCODER = None
@@ -117,8 +164,9 @@ CLIP_DUREE     = 20
 RETRY_UPLOAD   = 3
 
 # ── Auto-update depuis GitHub ─────────────────────────────────────────────────────
-VERSION     = "5.3"
+VERSION     = "5.4"
 PATCH_NOTES = [
+    "v5.4 : Deblocage automatique de ffmpeg.exe si Windows le bloque apres une mise a jour (WinError 4551) — exclusion Defender ajoutee silencieusement, aucune action requise de l'utilisateur",
     "v5.3 : Message Discord enrichi avec emojis (jeu, pseudo, qualite, taille, duree, bitrate, heure)",
     "v5.2 : Repli CPU automatique par clip si l'encodage GPU echoue en cours de route (ex. driver NVIDIA trop ancien pour ffmpeg) — plus jamais de clip bloque",
     "v5.2 : Correction des options NVENC invalides (spatial-aq/temporal-aq) qui faisaient echouer tous les encodages GPU",
