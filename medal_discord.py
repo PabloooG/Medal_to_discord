@@ -47,6 +47,20 @@ def ln_ok(msg):   log_write("OK  ", msg)
 def ln_warn(msg): log_write("WARN", msg)
 def ln_err(msg):  log_write("ERR ", msg)
 
+def _probe_for(ffmpeg_path: str) -> str:
+    """Chemin de ffprobe a cote de ffmpeg, quelle que soit la casse du nom
+    (Windows renvoie parfois 'ffmpeg.EXE' : un simple remplacement echouait).
+    Fonctionne avec des \\ comme avec des /."""
+    if not ffmpeg_path:
+        return ""
+    dossier, sep, nom = ffmpeg_path.rpartition("\\") if "\\" in ffmpeg_path else ffmpeg_path.rpartition("/")
+    probe = dossier + sep + re.sub(r"(?i)^ffmpeg", "ffprobe", nom)
+    if not os.path.isfile(probe):
+        alt = dossier + sep + "ffprobe.exe"
+        if os.path.isfile(alt):
+            return alt
+    return probe
+
 # ── CONFIGURATION ─────────────────────────────────────────────────────────────────
 # Ces valeurs sont vides par defaut : l'installeur les remplit automatiquement
 # lors de l'installation (pseudo / dossier clips / webhook(s)).
@@ -55,7 +69,7 @@ WEBHOOK_URL2 = ""
 WEBHOOK_URL3 = ""
 FOLDER       = r""
 FFMPEG_PATH  = r""
-FFPROBE_PATH = FFMPEG_PATH.replace("ffmpeg.exe", "ffprobe.exe") if FFMPEG_PATH else ""
+FFPROBE_PATH = _probe_for(FFMPEG_PATH)
 PSEUDO       = ""
 
 def _unblock_ffmpeg():
@@ -133,6 +147,9 @@ def _test_ffmpeg(path: str) -> dict:
         d["encodeur"] = "libx264"
     else:
         d.update(etat="sans_h264", code_retour=r.returncode, sortie=(r.stderr or "")[-500:])
+    if d["etat"] == "ok" and not os.path.isfile(_probe_for(path)):
+        # Sans ffprobe a cote, la duree des clips serait illisible : on le considere incomplet
+        d.update(etat="sans_ffprobe", erreur=f"ffprobe introuvable a cote de ffmpeg ({_probe_for(path)})")
     return d
 
 def _persist_ffmpeg_path(new_path: str):
@@ -277,7 +294,7 @@ def _migrate_to_stable():
             return
         with _ffmpeg_swap_lock:         # attend la fin d'un eventuel encodage en cours
             ancien = FFMPEG_PATH
-            FFMPEG_PATH, FFPROBE_PATH = new, new.replace("ffmpeg.exe", "ffprobe.exe")
+            FFMPEG_PATH, FFPROBE_PATH = new, _probe_for(new)
             FF_DIAG = d
         _persist_ffmpeg_path(new)
         ln_ok(f"Passage a FFmpeg stable termine : {new} ({d.get('version', '')}) — ancien : {ancien}")
@@ -294,7 +311,7 @@ def _resolve_ffmpeg():
               os.path.join(os.path.expanduser("~"), "Desktop", "Medal_to_Discord", "ffmpeg", "bin", "ffmpeg.exe"),
               WINGET_LINK, shutil.which("ffmpeg")]:
         if c and os.path.isfile(c):
-            FFMPEG_PATH, FFPROBE_PATH = c, c.replace("ffmpeg.exe", "ffprobe.exe")
+            FFMPEG_PATH, FFPROBE_PATH = c, _probe_for(c)
             return
 
 def _resolve_encoder():
@@ -313,7 +330,7 @@ def _resolve_encoder():
         ancien = FFMPEG_PATH
         repaired = _repair_ffmpeg()
         if repaired:
-            FFMPEG_PATH, FFPROBE_PATH = repaired, repaired.replace("ffmpeg.exe", "ffprobe.exe")
+            FFMPEG_PATH, FFPROBE_PATH = repaired, _probe_for(repaired)
             _persist_ffmpeg_path(repaired)
             ln_ok(f"FFmpeg repare automatiquement : {repaired}")
             notify_problem(
@@ -326,7 +343,10 @@ def _resolve_encoder():
             d = _test_ffmpeg(FFMPEG_PATH)
 
     FF_DIAG = d
-    ENCODER = d.get("encodeur") if d["etat"] == "ok" else None
+    # Sans ffprobe, le script fonctionne quand meme (duree lue avec ffmpeg)
+    ENCODER = d.get("encodeur") if d["etat"] in ("ok", "sans_ffprobe") else None
+    if d["etat"] == "sans_ffprobe":
+        log_write("WARN", f"{d.get('erreur')} — la duree des clips sera lue avec ffmpeg.")
     if ENCODER == "h264_nvenc":
         ln_ok("Encodage GPU NVIDIA (h264_nvenc) disponible.")
     elif ENCODER == "libx264":
@@ -342,8 +362,11 @@ RETRY_UPLOAD   = 3
 ANTI_DOUBLON_SECS = 30   # 2 clips a moins de 30 s d'ecart : seul le premier est envoye
 
 # ── Auto-update depuis GitHub ─────────────────────────────────────────────────────
-VERSION     = "5.5"
+VERSION     = "5.5.1"
 PATCH_NOTES = [
+    "v5.5.1 : Correction urgente — apres la reparation de FFmpeg, ffprobe etait mal trouve (nom en majuscules 'ffmpeg.EXE') et chaque clip etait refuse comme 'illisible' (E13). ffprobe est maintenant trouve quelle que soit la casse ou la forme du chemin",
+    "v5.5.1 : Plus aucun clip bloque par ffprobe — s'il est absent, bloque ou inutilisable, la duree du clip est lue directement avec ffmpeg et le clip part normalement",
+    "v5.5.1 : Reparation plus sure — le script n'adopte plus un ffmpeg qui n'a pas de ffprobe a cote de lui",
     "v5.5 : FFmpeg stable — au premier demarrage, l'ancienne version de FFmpeg est remplacee en arriere-plan par la version stable de Gyan (reconnue par Windows), sans rien couper ; si FFmpeg tombe quand meme en panne, le script le repare tout seul",
     "v5.5 : Anti-doublon — si 2 clips sont faits a moins de 30 s d'intervalle, seul le premier est envoye",
     "v5.5 : Plusieurs salons — si un salon rate le clip, il le recoit plus tard (1 min, 5 min, 15 min puis 1 h)",
@@ -631,6 +654,18 @@ def wait_for_file(path: str, timeout: int = 60, stable_secs: int = 3) -> bool:
 
 LAST_PROBE_ERROR = ""  # derniere erreur de ffprobe (pour les alertes detaillees)
 
+def _duration_via_ffmpeg(path: str) -> float:
+    """Secours : lit la duree dans la sortie de 'ffmpeg -i' (ligne 'Duration: 00:00:40.00')."""
+    try:
+        r = subprocess.run([FFMPEG_PATH, "-hide_banner", "-i", path], capture_output=True,
+                           text=True, creationflags=NO_WINDOW, timeout=60)
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr or "")
+        if m:
+            return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    except Exception:
+        pass
+    return 0.0
+
 def get_duration(path: str) -> float:
     global LAST_PROBE_ERROR
     LAST_PROBE_ERROR = ""
@@ -640,14 +675,17 @@ def get_duration(path: str) -> float:
             "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1", path
         ], capture_output=True, text=True, creationflags=NO_WINDOW)
+        try:
+            return float(r.stdout.strip())
+        except Exception:
+            LAST_PROBE_ERROR = (r.stderr or "").strip() or f"sortie illisible : {r.stdout.strip()[:200]!r}"
     except Exception as e:
         LAST_PROBE_ERROR = f"ffprobe n'a pas pu etre lance ({FFPROBE_PATH}) : {e}"
-        return 0.0
-    try:
-        return float(r.stdout.strip())
-    except Exception:
-        LAST_PROBE_ERROR = (r.stderr or "").strip() or f"sortie illisible : {r.stdout.strip()[:200]!r}"
-        return 0.0
+    # Secours : ffprobe absent, bloque ou mal trouve -> on lit la duree avec ffmpeg
+    dur = _duration_via_ffmpeg(path)
+    if dur > 0:
+        log_write("WARN", f"ffprobe inutilisable ({LAST_PROBE_ERROR[:150]}) — duree lue avec ffmpeg : {dur:.1f}s")
+    return dur
 
 GAME_ALIASES = {
     "apexlegends":     "Apex Legends",
@@ -1325,6 +1363,11 @@ def _report_startup_failure():
                 details=[f"Fichier bloque : {d.get('chemin')}", f"Erreur : {d.get('erreur', '?')}"] + reparation,
                 solution=(fin + " Si internet fonctionne, Windows bloque aussi la version de remplacement : "
                           "Securite Windows > Controle des applications et du navigateur."))
+        elif etat == "sans_ffprobe":
+            notify_problem(
+                "E01", "FFprobe introuvable", entete,
+                details=[f"ffmpeg : {d.get('chemin')}", f"Erreur : {d.get('erreur', '?')}"] + reparation,
+                solution=fin)
         elif etat == "erreur":
             notify_problem(
                 "E03", "FFmpeg ne demarre pas", entete,
